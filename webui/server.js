@@ -49,12 +49,23 @@ import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 
 import { close_api, delay, send, startService, waitForApi } from '../utils/utils.js'
-import { upsertUser, writeUserinfoFile, parseUserinfoJson } from '../utils/userinfo.js'
+import { upsertUser, writeUserinfoFile, parseUserinfoJson, probeDirWritable } from '../utils/userinfo.js'
 import { buildDeviceCookie, generateDevice, migrateUserinfoDevice } from '../utils/device.js'
 import { maskEmail, maskIdentifier, summarizeResponse } from '../utils/safeLog.js'
 import { printGreen, printMagenta, printRed, printYellow } from '../utils/colorOut.js'
 import { nextCronRuns } from '../utils/date.js'
 import { clearInvalidCredential, readCheckinStatus } from '../utils/checkinStatus.js'
+import {
+  MAX_BODY_LENGTH,
+  MAX_ITEMS,
+  MAX_TITLE_LENGTH,
+  normalizeAnnouncement,
+  readAnnouncements,
+  sortAnnouncements,
+  validateAnnouncement,
+  visibleAnnouncements,
+  writeAnnouncements,
+} from '../utils/announcements.js'
 import {
   buildEmailCodeMail,
   clearMailNotice,
@@ -355,6 +366,32 @@ if (!process.env.USERINFO_FILE) {
 }
 const USERINFO_FILE = process.env.USERINFO_FILE
 
+/**
+ * 凭据目录可写性自检结果（启动时探测一次，之后在每次写失败后重新探测）。
+ * 目的：把「扫码登录成功但没保存」的沉默失败，变成启动横幅 + 顶栏徽章 + 登录弹窗
+ * 三处都能看见的明确提示，并直接给出宿主机侧的修复命令。
+ * Docker 场景的典型成因：宿主机 ./data 由 sudo 或 Docker 守护进程以 root 创建，
+ * 容器内普通用户（uid 1000）既不能建 .tmp 也不能 rename。
+ */
+const dataDir = path.dirname(USERINFO_FILE)
+const dataWritable = probeDirWritable(dataDir)
+
+/** 重新探测可写性（写失败后调用，避免一次探测结果长期误导） */
+function recheckDataWritable() {
+  const r = probeDirWritable(dataDir)
+  dataWritable.writable = r.writable
+  dataWritable.reason = r.reason
+  return dataWritable.writable
+}
+
+/** 当前进程 uid/gid，用于给出准确的 chown 命令（非 Linux 环境下 getuid 不存在，回落 1000） */
+function currentUidGid() {
+  return {
+    uid: typeof process.getuid === 'function' ? process.getuid() : 1000,
+    gid: typeof process.getgid === 'function' ? process.getgid() : 1000,
+  }
+}
+
 const BOOT_AT = new Date().toISOString()
 
 // ────────────────────────── 凭据文件 ──────────────────────────
@@ -378,7 +415,10 @@ function readUserinfoRaw() {
 }
 
 function saveUserinfo(arr) {
-  return writeUserinfoFile(JSON.stringify(arr))
+  const ok = writeUserinfoFile(JSON.stringify(arr))
+  // 写失败后立刻复测目录：若是权限问题，前端徽章与登录提示会据此给出修复命令
+  if (!ok) recheckDataWritable()
+  return ok
 }
 
 /**
@@ -825,6 +865,8 @@ function saveAccountsAuth(map) {
     return true
   } catch (e) {
     printRed(`[webui] 写入账号密码文件失败：${e.message}`)
+    // 与凭据文件同一目录，写失败多半也是权限问题：复测后让前端徽章同步显示
+    recheckDataWritable()
     try { fs.rmSync(tmp, { force: true }) } catch { /* 忽略 */ }
     return false
   }
@@ -1100,6 +1142,14 @@ app.get('/api/status', wrap(async (req, res) => {
     accountCount: readUserinfo().length,
     accountsLockEnabled: true,
     apiServiceRunning: loginApi.running(),
+    // 凭据目录是否可写：前端据此在顶栏徽章与登录成功提示里如实告知「没保存」及原因
+    credential: {
+      file: USERINFO_FILE,
+      dir: dataDir,
+      writable: dataWritable.writable,
+      reason: dataWritable.reason || '',
+      ...currentUidGid(),
+    },
   })
 }))
 
@@ -1120,6 +1170,140 @@ app.get('/api/expired', wrap(async (req, res) => {
       detectedAt: invalidCreds[String(u.userid)],
     }))
   res.json({ count: accounts.length, accounts })
+}))
+
+// ── 站点公告 ──
+// 读取无需任何账号（登录页外的访客也能看到公告），但仍受全局访问密码保护；
+// 发布 / 修改 / 删除必须通过 admin 验证，且与「账号管理」「全量签到」共用同一套
+// 防爆破计数桶（failsByIp / failsByAcct('admin')），不额外发明权限模型。
+
+/** 公告文件路径：与 checkinStatusFile 同样的推导方式，跟随 USERINFO_FILE 所在目录 */
+function announcementsFile() {
+  const base = process.env.USERINFO_FILE
+    ? path.dirname(process.env.USERINFO_FILE)
+    : path.join(ROOT, 'data')
+  return path.join(base, 'announcements.json')
+}
+
+/** 读取全部公告（含草稿）；文件损坏时返回空列表，不抛异常 */
+function readAnnouncementItems() {
+  return readAnnouncements(announcementsFile())
+}
+
+/** admin 校验失败时抛出与其它管理接口一致的错误（423=锁定，401=未通过验证） */
+function requireAnnouncementAdmin(req) {
+  const admin = verifyAdminGuarded(req)
+  if (admin.scope) return admin.scope
+  const err = new Error(admin.message)
+  err.status = admin.locked ? 423 : 401
+  err.code = admin.locked ? 'accounts-auth' : 'admin-required'
+  if (admin.retryAfter > 0) err.retryAfterMs = admin.retryAfter * 1000
+  throw err
+}
+
+/** 把规范化后的公告落盘；失败时抛 500（公告文件不可写是服务端问题，不该静默吞掉） */
+function persistAnnouncements(items) {
+  const result = writeAnnouncements(announcementsFile(), items)
+  if (!result.ok) {
+    printRed(`[webui] 写入公告文件失败：${result.error}`)
+    const err = new Error('公告保存失败：无法写入数据文件，请检查 data 目录权限')
+    err.status = 500
+    throw err
+  }
+}
+
+/**
+ * 公告列表（公开，不需要账号验证）。
+ * 只返回非草稿公告：草稿是管理员写着还没发布的内容，不能提前泄漏给访客。
+ */
+app.get('/api/announcements', wrap(async (req, res) => {
+  const { items, updatedAt } = readAnnouncementItems()
+  const visible = visibleAnnouncements(items)
+  res.json({
+    count: visible.length,
+    updatedAt,
+    // 字段逐个挑出来返回，避免以后往文件里加了内部字段就被顺手暴露出去
+    items: visible.map(it => ({
+      id: it.id,
+      title: it.title,
+      body: it.body,
+      level: it.level,
+      pinned: it.pinned,
+      createdAt: it.createdAt,
+      updatedAt: it.updatedAt,
+    })),
+  })
+}))
+
+/** 公告管理列表（admin）：含草稿，供「公告管理」标签页编辑 */
+app.get('/api/announcements/manage', wrap(async (req, res) => {
+  requireAnnouncementAdmin(req)
+  const { items, updatedAt } = readAnnouncementItems()
+  res.json({
+    count: items.length,
+    updatedAt,
+    limits: { title: MAX_TITLE_LENGTH, body: MAX_BODY_LENGTH, items: MAX_ITEMS },
+    items: sortAnnouncements(items),
+  })
+}))
+
+/** 发布公告（admin） */
+app.post('/api/announcements', wrap(async (req, res) => {
+  requireAnnouncementAdmin(req)
+  const { items } = readAnnouncementItems()
+  if (items.length >= MAX_ITEMS) {
+    const err = new Error(`公告数量已达上限（${MAX_ITEMS} 条），请先删除不再需要的公告`)
+    err.status = 400
+    throw err
+  }
+  const item = normalizeAnnouncement(req.body || {})
+  const check = validateAnnouncement(item)
+  if (!check.ok) {
+    const err = new Error(check.error)
+    err.status = 400
+    throw err
+  }
+  persistAnnouncements([...items, item])
+  res.status(201).json({ ok: true, item })
+}))
+
+/** 修改公告（admin）：id 与 createdAt 保持不变，其余字段整体覆盖 */
+app.put('/api/announcements/:id', wrap(async (req, res) => {
+  requireAnnouncementAdmin(req)
+  const id = String(req.params.id || '').trim()
+  const { items } = readAnnouncementItems()
+  const index = items.findIndex(it => it.id === id)
+  if (index < 0) {
+    const err = new Error('公告不存在或已被删除')
+    err.status = 404
+    throw err
+  }
+  const item = normalizeAnnouncement(req.body || {}, { id, createdAt: items[index].createdAt })
+  const check = validateAnnouncement(item)
+  if (!check.ok) {
+    const err = new Error(check.error)
+    err.status = 400
+    throw err
+  }
+  const next = [...items]
+  next[index] = item
+  persistAnnouncements(next)
+  res.json({ ok: true, item })
+}))
+
+/** 删除公告（admin） */
+app.delete('/api/announcements/:id', wrap(async (req, res) => {
+  requireAnnouncementAdmin(req)
+  const id = String(req.params.id || '').trim()
+  const { items } = readAnnouncementItems()
+  const next = items.filter(it => it.id !== id)
+  if (next.length === items.length) {
+    const err = new Error('公告不存在或已被删除')
+    err.status = 404
+    throw err
+  }
+  persistAnnouncements(next)
+  res.json({ ok: true, deleted: id, count: next.length })
 }))
 
 // ── 扫码登录 ──
@@ -1288,7 +1472,7 @@ app.post('/api/phone/login', wrap(async (req, res) => {
     if (saved) clearInvalidCredentialMark(loggedUserid)
     pendingPhoneDevices.delete(phone)
     const userid = maskIdentifier(loggedUserid)
-    printGreen(`[webui] 手机号登录成功，账号 ${userid} 已保存`)
+    printGreen(`[webui] 手机号登录成功，账号 ${userid} ${saved ? '已保存到凭据文件' : '获取成功（写文件失败，凭据未持久化）'}`)
     // 票根：前端拿到它就能立刻为该账号绑定通知邮箱
     return res.json({ ok: true, userid, saved, bindTicket: issueBindTicket(loggedUserid) })
   }
@@ -1837,6 +2021,19 @@ app.listen(WEBUI_PORT, () => {
   printYellow(`  计划任务: ${cron.validate(SCHEDULE) ? SCHEDULE : `${SCHEDULE} (无效！定时签到未启用)`}（${TIMEZONE}）`)
   printYellow(`  下次执行: ${nextRuns(1)[0] || '-'}`)
   printYellow(`  凭据文件: ${USERINFO_FILE}（${readUserinfo().length} 个账号）`)
+  if (dataWritable.writable) {
+    printGreen(`  凭据目录: ${dataDir} 可写`)
+  } else {
+    // 沉默失败是这个问题最坑的地方：登录明明成功，凭据却没落盘，重启就丢。
+    // 启动时就红字报出来，并直接给宿主机侧可执行的修复命令。
+    const { uid, gid } = currentUidGid()
+    printRed(`  ⚠ 凭据目录不可写: ${dataDir}（${dataWritable.reason || '未知原因'}）`)
+    printRed('    扫码/手机号登录会成功，但凭据写不进 userinfo.json，重启即丢；')
+    printRed('    手动签到也会读不到账号。请在宿主机执行下面这条命令后重启容器：')
+    printRed(`      sudo chown -R ${uid}:${gid} ./data`)
+    printRed(`    或在该项目的 .env 中设置 PUID=${uid} / PGID=${gid} 后重新 up（入口脚本会自动修正属主）。`)
+    printRed('    不要用 chmod 777：data 目录里是完整登录 token。')
+  }
   printYellow(`  访问密码: ${WEBUI_PASSWORD ? '已启用' : '未启用（仅建议在可信内网使用）'}`)
   printYellow(`  账号管理: 每账号独立密码（scrypt）· admin ${ACCOUNTS_PASSWORD || readAccountsAuth().admin ? '已启用' : '未启用'} · 账号 ${ACCOUNTS_MAX_ATTEMPTS} 次 / IP ${ACCOUNTS_IP_MAX_ATTEMPTS} 次错误锁定 ${ACCOUNTS_LOCK_MINUTES} 分钟`)
   if (ACCOUNTS_DISABLE_ID_DEFAULT) {
@@ -1881,6 +2078,13 @@ app.listen(WEBUI_PORT, () => {
     printYellow(`  手动签到配额: 每账号每天 ${CHECKIN_PER_USERID_DAILY} 次（按北京时间跨天重置）`)
   } else {
     printYellow('  手动签到配额: 已关闭（CHECKIN_PER_USERID_DAILY=0）')
+  }
+  // 启动时读一次公告文件：文件缺失 / 损坏都会走空列表，所以这行永远打得出来，
+  // 也能让管理员一眼确认「公告文件到底被读到了几条」，不用打开页面去数。
+  {
+    const ann = readAnnouncementItems().items
+    const annVisible = visibleAnnouncements(ann).length
+    printYellow(`  站点公告: 共 ${ann.length} 条（对外可见 ${annVisible} 条，草稿 ${ann.length - annVisible} 条）· 文件 ${announcementsFile()}`)
   }
 
   if (cron.validate(SCHEDULE)) {
